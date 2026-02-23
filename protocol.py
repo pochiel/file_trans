@@ -1,15 +1,15 @@
 """
 file_trans protocol definition and message handling.
 
-Protocol V0.1 - 8-byte fixed header + variable-length payload (TLV).
+Protocol V1.0 - 8-byte fixed header + variable-length payload (TLV).
 """
 
 import struct
 from enum import IntEnum
 
 # Protocol version
-PROTO_MAJOR = 0x00
-PROTO_MINOR = 0x01
+PROTO_MAJOR = 0x01
+PROTO_MINOR = 0x00
 
 # Header format: major(1B) + minor(1B) + command(2B) + payload_length(4B) = 8B
 HEADER_FORMAT = "!BBHI"
@@ -17,6 +17,10 @@ HEADER_SIZE = 8
 
 # Default chunk size for file transfer
 DEFAULT_CHUNK_SIZE = 65536  # 64KB
+
+# File list entry types
+ENTRY_FILE = 0x00
+ENTRY_DIR  = 0x01
 
 
 class Command(IntEnum):
@@ -33,6 +37,8 @@ class Command(IntEnum):
     FILE_REQUEST = 0x0020
     HEARTBEAT = 0x0030
     HEARTBEAT_ACK = 0x0031
+    FILE_LIST_REQUEST = 0x0040
+    FILE_LIST_RESPONSE = 0x0041
 
 
 class Message:
@@ -109,9 +115,54 @@ def build_file_request_payload(filename: str) -> bytes:
 
 
 def parse_file_request_payload(payload: bytes) -> str:
-    """Returns filename."""
+    """Returns filename (may include relative path e.g. 'sub_dir/file.txt')."""
     name_len = struct.unpack("!H", payload[:2])[0]
     return payload[2:2 + name_len].decode("utf-8")
+
+
+def build_file_list_request_payload(path: str) -> bytes:
+    """path: relative path from share root, e.g. '' for root, 'sub_dir1' for subdir."""
+    path_bytes = path.encode("utf-8")
+    return struct.pack("!H", len(path_bytes)) + path_bytes
+
+
+def parse_file_list_request_payload(payload: bytes) -> str:
+    """Returns path string (empty string = root)."""
+    path_len = struct.unpack("!H", payload[:2])[0]
+    if path_len == 0:
+        return ""
+    return payload[2:2 + path_len].decode("utf-8")
+
+
+def build_file_list_response_payload(entries: list) -> bytes:
+    """
+    entries: list of dicts {"name": str, "is_dir": bool, "size": int}
+    """
+    parts = [struct.pack("!H", len(entries))]
+    for e in entries:
+        name_bytes = e["name"].encode("utf-8")
+        entry_type = ENTRY_DIR if e["is_dir"] else ENTRY_FILE
+        parts.append(struct.pack("!BH", entry_type, len(name_bytes)))
+        parts.append(name_bytes)
+        parts.append(struct.pack("!Q", e["size"]))
+    return b"".join(parts)
+
+
+def parse_file_list_response_payload(payload: bytes) -> list:
+    """Returns list of dicts {"name": str, "is_dir": bool, "size": int}."""
+    offset = 0
+    count = struct.unpack_from("!H", payload, offset)[0]
+    offset += 2
+    entries = []
+    for _ in range(count):
+        entry_type, name_len = struct.unpack_from("!BH", payload, offset)
+        offset += 3
+        name = payload[offset:offset + name_len].decode("utf-8")
+        offset += name_len
+        size = struct.unpack_from("!Q", payload, offset)[0]
+        offset += 8
+        entries.append({"name": name, "is_dir": entry_type == ENTRY_DIR, "size": size})
+    return entries
 
 
 # --- Convenience message constructors ---
@@ -154,3 +205,9 @@ def msg_file_verify_ng() -> Message:
 
 def msg_file_request(filename: str) -> Message:
     return Message(Command.FILE_REQUEST, build_file_request_payload(filename))
+
+def msg_file_list_request(path: str = "") -> Message:
+    return Message(Command.FILE_LIST_REQUEST, build_file_list_request_payload(path))
+
+def msg_file_list_response(entries: list) -> Message:
+    return Message(Command.FILE_LIST_RESPONSE, build_file_list_response_payload(entries))

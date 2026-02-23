@@ -1,14 +1,14 @@
 """
 File transfer logic: send and receive files over an established Session.
 
-Handles FileOffer/FileAccept/FileData/FileComplete/FileVerify sequences.
+Handles FileOffer/FileAccept/FileData/FileComplete/FileVerify sequences,
+FileRequest, and FileListRequest/FileListResponse (V1.0).
 """
 
 import os
 import hashlib
 import logging
 import threading
-import time
 
 from protocol import (
     Command, Message, DEFAULT_CHUNK_SIZE,
@@ -16,8 +16,10 @@ from protocol import (
     msg_file_data, msg_file_complete,
     msg_file_verify_ok, msg_file_verify_ng,
     msg_file_request,
+    msg_file_list_request, msg_file_list_response,
     parse_file_offer_payload, parse_file_data_payload,
     parse_file_complete_payload, parse_file_request_payload,
+    parse_file_list_request_payload, parse_file_list_response_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,9 +30,7 @@ class FileTransferManager:
 
     def __init__(self, session):
         self.session = session
-        self._pending_offer = None      # (file_size, filename) awaiting accept/reject
         self._recv_state = None         # dict with receive-in-progress state
-        self._send_complete = threading.Event()
         self._offer_response = threading.Event()
         self._offer_accepted = False
         self._verify_response = threading.Event()
@@ -38,13 +38,20 @@ class FileTransferManager:
 
         # Directory to save received files
         self.receive_dir = "."
-        # Directory to serve files from (for FileRequest)
+        # Directory to serve files from (for FileRequest and FileListRequest)
         self.share_dir = "."
+
+        # Track the last path requested from the peer (for callback context)
+        self._pending_list_path = ""
 
         # Progress callback: func(bytes_transferred, total_bytes)
         self.on_progress = None
         # Transfer complete callback: func(filename, success, message)
         self.on_transfer_complete = None
+        # File list received callback: func(entries, path)
+        #   entries: list of {"name": str, "is_dir": bool, "size": int}
+        #   path: relative path that was requested (empty string = root)
+        self.on_file_list_received = None
 
     def handle_message(self, msg: Message):
         """Called from the session's recv loop for file-related commands."""
@@ -70,6 +77,10 @@ class FileTransferManager:
             self._verify_response.set()
         elif cmd == Command.FILE_REQUEST:
             self._handle_file_request(msg)
+        elif cmd == Command.FILE_LIST_REQUEST:
+            self._handle_file_list_request(msg)
+        elif cmd == Command.FILE_LIST_RESPONSE:
+            self._handle_file_list_response(msg)
 
     # --- Sending a file ---
 
@@ -208,7 +219,6 @@ class FileTransferManager:
             logger.error(f"File verification FAILED: {state['filename']} "
                          f"expected={expected_hash.hex()} actual={actual_hash.hex()}")
             self.session.send_message(msg_file_verify_ng())
-            # Delete corrupted file
             try:
                 os.remove(state["save_path"])
             except OSError:
@@ -222,7 +232,7 @@ class FileTransferManager:
     # --- File request ---
 
     def request_file(self, filename: str):
-        """Request a file from the peer. The peer will respond with FileOffer."""
+        """Request a file from the peer (FileRequest). Peer responds with FileOffer."""
         logger.info(f"Requesting file: {filename}")
         self.session.send_message(msg_file_request(filename))
 
@@ -230,11 +240,93 @@ class FileTransferManager:
         filename = parse_file_request_payload(msg.payload)
         logger.info(f"FileRequest received: {filename}")
 
-        filepath = os.path.join(self.share_dir, os.path.basename(filename))
+        filepath = self._safe_share_path(filename)
+        if filepath is None:
+            logger.error(f"FileRequest rejected (path traversal attempt): {filename}")
+            return
+
         if not os.path.isfile(filepath):
             logger.error(f"Requested file not found: {filepath}")
             return
 
-        # Start sending in a separate thread to not block the recv loop
         t = threading.Thread(target=self.send_file, args=(filepath,), daemon=True)
         t.start()
+
+    # --- File list (V1.0) ---
+
+    def request_file_list(self, path: str = ""):
+        """Send FileListRequest for the given relative path (empty = root)."""
+        self._pending_list_path = path
+        logger.info(f"Requesting file list: path={path!r}")
+        self.session.send_message(msg_file_list_request(path))
+
+    def send_file_list(self, path: str = ""):
+        """Scan share_dir at the given relative path and send FileListResponse."""
+        entries = self._scan_share_dir(path)
+        logger.info(f"Sending file list: path={path!r}, {len(entries)} entries")
+        self.session.send_message(msg_file_list_response(entries))
+
+    def _handle_file_list_request(self, msg: Message):
+        path = parse_file_list_request_payload(msg.payload)
+        logger.info(f"FileListRequest received: path={path!r}")
+
+        if path and self._safe_share_path(path) is None:
+            logger.error(f"FileListRequest rejected (path traversal attempt): {path}")
+            self.session.send_message(msg_file_list_response([]))
+            return
+
+        entries = self._scan_share_dir(path)
+        logger.info(f"Responding with {len(entries)} entries for path={path!r}")
+        self.session.send_message(msg_file_list_response(entries))
+
+    def _handle_file_list_response(self, msg: Message):
+        entries = parse_file_list_response_payload(msg.payload)
+        path = self._pending_list_path
+        logger.info(f"FileListResponse received: path={path!r}, {len(entries)} entries")
+        if self.on_file_list_received:
+            self.on_file_list_received(entries, path)
+
+    # --- Internal helpers ---
+
+    def _safe_share_path(self, relative_path: str):
+        """
+        Resolve relative_path against share_dir and verify it stays within share_dir.
+        Returns the resolved absolute path on success, None on traversal attempt.
+        """
+        base = os.path.realpath(self.share_dir)
+        target = os.path.realpath(os.path.join(base, relative_path))
+        if target == base or target.startswith(base + os.sep):
+            return target
+        return None
+
+    def _scan_share_dir(self, path: str = "") -> list:
+        """
+        Scan share_dir/path (one level only) and return entry dicts.
+        Returns [] if the path doesn't exist or is inaccessible.
+        """
+        base = os.path.realpath(self.share_dir)
+        if path:
+            scan_dir = os.path.realpath(os.path.join(base, path))
+            if scan_dir != base and not scan_dir.startswith(base + os.sep):
+                logger.error(f"_scan_share_dir: path outside share_dir: {path}")
+                return []
+        else:
+            scan_dir = base
+
+        if not os.path.isdir(scan_dir):
+            logger.warning(f"Directory not found or inaccessible: {scan_dir}")
+            return []
+
+        entries = []
+        try:
+            for name in sorted(os.listdir(scan_dir)):
+                full = os.path.join(scan_dir, name)
+                if os.path.isdir(full):
+                    entries.append({"name": name, "is_dir": True, "size": 0})
+                elif os.path.isfile(full):
+                    entries.append({"name": name, "is_dir": False,
+                                    "size": os.path.getsize(full)})
+        except OSError as e:
+            logger.error(f"Error scanning directory {scan_dir}: {e}")
+
+        return entries
