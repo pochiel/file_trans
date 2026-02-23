@@ -1,0 +1,156 @@
+"""
+file_trans protocol definition and message handling.
+
+Protocol V0.1 - 8-byte fixed header + variable-length payload (TLV).
+"""
+
+import struct
+from enum import IntEnum
+
+# Protocol version
+PROTO_MAJOR = 0x00
+PROTO_MINOR = 0x01
+
+# Header format: major(1B) + minor(1B) + command(2B) + payload_length(4B) = 8B
+HEADER_FORMAT = "!BBHI"
+HEADER_SIZE = 8
+
+# Default chunk size for file transfer
+DEFAULT_CHUNK_SIZE = 65536  # 64KB
+
+
+class Command(IntEnum):
+    HELLO = 0x0000
+    BYE = 0x0001
+    HELLO_ACK = 0x0002
+    FILE_OFFER = 0x0010
+    FILE_ACCEPT = 0x0011
+    FILE_REJECT = 0x0012
+    FILE_DATA = 0x0013
+    FILE_COMPLETE = 0x0014
+    FILE_VERIFY_OK = 0x0015
+    FILE_VERIFY_NG = 0x0016
+    FILE_REQUEST = 0x0020
+    HEARTBEAT = 0x0030
+    HEARTBEAT_ACK = 0x0031
+
+
+class Message:
+    """Represents a single protocol message (header + payload)."""
+
+    __slots__ = ("major", "minor", "command", "payload")
+
+    def __init__(self, command: Command, payload: bytes = b"",
+                 major: int = PROTO_MAJOR, minor: int = PROTO_MINOR):
+        self.major = major
+        self.minor = minor
+        self.command = command
+        self.payload = payload
+
+    def pack(self) -> bytes:
+        header = struct.pack(HEADER_FORMAT, self.major, self.minor,
+                             self.command, len(self.payload))
+        return header + self.payload
+
+    @staticmethod
+    def unpack_header(data: bytes) -> tuple:
+        """Unpack 8-byte header. Returns (major, minor, command, payload_length)."""
+        if len(data) < HEADER_SIZE:
+            raise ValueError(f"Header too short: {len(data)} bytes")
+        major, minor, cmd, payload_len = struct.unpack(HEADER_FORMAT, data[:HEADER_SIZE])
+        return major, minor, cmd, payload_len
+
+    def __repr__(self):
+        try:
+            cmd_name = Command(self.command).name
+        except ValueError:
+            cmd_name = f"0x{self.command:04x}"
+        return f"Message({cmd_name}, payload={len(self.payload)}B)"
+
+
+# --- Payload builders ---
+
+def build_file_offer_payload(file_size: int, filename: str) -> bytes:
+    name_bytes = filename.encode("utf-8")
+    return struct.pack("!QH", file_size, len(name_bytes)) + name_bytes
+
+
+def parse_file_offer_payload(payload: bytes) -> tuple:
+    """Returns (file_size, filename)."""
+    file_size, name_len = struct.unpack("!QH", payload[:10])
+    filename = payload[10:10 + name_len].decode("utf-8")
+    return file_size, filename
+
+
+def build_file_data_payload(offset: int, chunk: bytes) -> bytes:
+    return struct.pack("!Q", offset) + chunk
+
+
+def parse_file_data_payload(payload: bytes) -> tuple:
+    """Returns (offset, chunk_data)."""
+    offset = struct.unpack("!Q", payload[:8])[0]
+    return offset, payload[8:]
+
+
+def build_file_complete_payload(sha256_hash: bytes) -> bytes:
+    if len(sha256_hash) != 32:
+        raise ValueError(f"SHA-256 hash must be 32 bytes, got {len(sha256_hash)}")
+    return sha256_hash
+
+
+def parse_file_complete_payload(payload: bytes) -> bytes:
+    """Returns SHA-256 hash (32 bytes)."""
+    return payload[:32]
+
+
+def build_file_request_payload(filename: str) -> bytes:
+    name_bytes = filename.encode("utf-8")
+    return struct.pack("!H", len(name_bytes)) + name_bytes
+
+
+def parse_file_request_payload(payload: bytes) -> str:
+    """Returns filename."""
+    name_len = struct.unpack("!H", payload[:2])[0]
+    return payload[2:2 + name_len].decode("utf-8")
+
+
+# --- Convenience message constructors ---
+
+def msg_hello() -> Message:
+    return Message(Command.HELLO)
+
+def msg_hello_ack() -> Message:
+    return Message(Command.HELLO_ACK)
+
+def msg_bye() -> Message:
+    return Message(Command.BYE)
+
+def msg_heartbeat() -> Message:
+    return Message(Command.HEARTBEAT)
+
+def msg_heartbeat_ack() -> Message:
+    return Message(Command.HEARTBEAT_ACK)
+
+def msg_file_offer(file_size: int, filename: str) -> Message:
+    return Message(Command.FILE_OFFER, build_file_offer_payload(file_size, filename))
+
+def msg_file_accept() -> Message:
+    return Message(Command.FILE_ACCEPT)
+
+def msg_file_reject() -> Message:
+    return Message(Command.FILE_REJECT)
+
+def msg_file_data(offset: int, chunk: bytes) -> Message:
+    return Message(Command.FILE_DATA, build_file_data_payload(offset, chunk))
+
+def msg_file_complete(sha256_hash: bytes) -> Message:
+    return Message(Command.FILE_COMPLETE, build_file_complete_payload(sha256_hash))
+
+def msg_file_verify_ok() -> Message:
+    return Message(Command.FILE_VERIFY_OK)
+
+def msg_file_verify_ng() -> Message:
+    return Message(Command.FILE_VERIFY_NG)
+
+def msg_file_request(filename: str) -> Message:
+    return Message(Command.FILE_REQUEST, build_file_request_payload(filename))
