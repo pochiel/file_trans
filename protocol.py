@@ -1,14 +1,15 @@
 """
 file_trans protocol definition and message handling.
 
-Protocol V1.0 - 8-byte fixed header + variable-length payload (TLV).
+Protocol V2.0 - 8-byte fixed header + variable-length payload (TLV).
+Post-handshake messages are AES-256-GCM encrypted (handled in connection.py).
 """
 
 import struct
 from enum import IntEnum
 
 # Protocol version
-PROTO_MAJOR = 0x01
+PROTO_MAJOR = 0x02
 PROTO_MINOR = 0x00
 
 # Header format: major(1B) + minor(1B) + command(2B) + payload_length(4B) = 8B
@@ -35,6 +36,7 @@ class Command(IntEnum):
     FILE_VERIFY_OK = 0x0015
     FILE_VERIFY_NG = 0x0016
     FILE_REQUEST = 0x0020
+    FILE_ACCEPT_RESUME = 0x0028
     HEARTBEAT = 0x0030
     HEARTBEAT_ACK = 0x0031
     FILE_LIST_REQUEST = 0x0040
@@ -76,16 +78,21 @@ class Message:
 
 # --- Payload builders ---
 
-def build_file_offer_payload(file_size: int, filename: str) -> bytes:
+def build_file_offer_payload(file_size: int, sha256: bytes, filename: str) -> bytes:
+    """V2.0: [size 8B][sha256 32B][name_len 2B][name]"""
+    if len(sha256) != 32:
+        raise ValueError(f"sha256 must be 32 bytes, got {len(sha256)}")
     name_bytes = filename.encode("utf-8")
-    return struct.pack("!QH", file_size, len(name_bytes)) + name_bytes
+    return struct.pack("!Q", file_size) + sha256 + struct.pack("!H", len(name_bytes)) + name_bytes
 
 
 def parse_file_offer_payload(payload: bytes) -> tuple:
-    """Returns (file_size, filename)."""
-    file_size, name_len = struct.unpack("!QH", payload[:10])
-    filename = payload[10:10 + name_len].decode("utf-8")
-    return file_size, filename
+    """Returns (file_size, sha256: bytes, filename)."""
+    file_size = struct.unpack_from("!Q", payload, 0)[0]
+    sha256 = payload[8:40]
+    name_len = struct.unpack_from("!H", payload, 40)[0]
+    filename = payload[42:42 + name_len].decode("utf-8")
+    return file_size, sha256, filename
 
 
 def build_file_data_payload(offset: int, chunk: bytes) -> bytes:
@@ -118,6 +125,15 @@ def parse_file_request_payload(payload: bytes) -> str:
     """Returns filename (may include relative path e.g. 'sub_dir/file.txt')."""
     name_len = struct.unpack("!H", payload[:2])[0]
     return payload[2:2 + name_len].decode("utf-8")
+
+
+def build_file_accept_resume_payload(offset: int) -> bytes:
+    return struct.pack("!Q", offset)
+
+
+def parse_file_accept_resume_payload(payload: bytes) -> int:
+    """Returns resume offset (bytes)."""
+    return struct.unpack("!Q", payload[:8])[0]
 
 
 def build_file_list_request_payload(path: str) -> bytes:
@@ -167,11 +183,13 @@ def parse_file_list_response_payload(payload: bytes) -> list:
 
 # --- Convenience message constructors ---
 
-def msg_hello() -> Message:
-    return Message(Command.HELLO)
+def msg_hello(pub_key: bytes) -> Message:
+    """V2.0: Hello carries 32-byte X25519 public key."""
+    return Message(Command.HELLO, pub_key)
 
-def msg_hello_ack() -> Message:
-    return Message(Command.HELLO_ACK)
+def msg_hello_ack(pub_key: bytes) -> Message:
+    """V2.0: HelloAck carries 32-byte X25519 public key."""
+    return Message(Command.HELLO_ACK, pub_key)
 
 def msg_bye() -> Message:
     return Message(Command.BYE)
@@ -182,11 +200,16 @@ def msg_heartbeat() -> Message:
 def msg_heartbeat_ack() -> Message:
     return Message(Command.HEARTBEAT_ACK)
 
-def msg_file_offer(file_size: int, filename: str) -> Message:
-    return Message(Command.FILE_OFFER, build_file_offer_payload(file_size, filename))
+def msg_file_offer(file_size: int, sha256: bytes, filename: str) -> Message:
+    """V2.0: includes full-file SHA-256 for resume support."""
+    return Message(Command.FILE_OFFER, build_file_offer_payload(file_size, sha256, filename))
 
 def msg_file_accept() -> Message:
     return Message(Command.FILE_ACCEPT)
+
+def msg_file_accept_resume(offset: int) -> Message:
+    """Accept a file offer and request resume from the given byte offset."""
+    return Message(Command.FILE_ACCEPT_RESUME, build_file_accept_resume_payload(offset))
 
 def msg_file_reject() -> Message:
     return Message(Command.FILE_REJECT)

@@ -3,17 +3,28 @@ TCP session management with heartbeat support.
 
 Provides Session class that wraps a TCP socket and handles:
 - Message send/receive with the protocol header
+- AES-256-GCM encryption of all post-handshake messages (V2.0)
+- ECDH (X25519) key exchange during Hello/HelloAck handshake
 - HeartBeat keep-alive (master sends, slave responds)
 - Session lifecycle (connect, accept, close)
 """
 
+import os
+import struct
 import socket
 import threading
 import logging
 import time
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey, X25519PublicKey)
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 from protocol import (
-    HEADER_SIZE, PROTO_MAJOR, PROTO_MINOR,
+    HEADER_SIZE, HEADER_FORMAT, PROTO_MAJOR, PROTO_MINOR,
     Message, Command,
     msg_hello, msg_hello_ack, msg_bye,
     msg_heartbeat, msg_heartbeat_ack,
@@ -22,8 +33,6 @@ from protocol import (
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL = 30  # seconds
-HEARTBEAT_TIMEOUT = 10   # seconds to wait for HeartBeatAck
-HEARTBEAT_MAX_RETRY = 3
 SLAVE_TIMEOUT = 120      # seconds without any message before slave considers master dead
 
 
@@ -40,6 +49,9 @@ class Session:
         self._recv_lock = threading.Lock()
         self._heartbeat_thread = None
         self._last_recv_time = time.monotonic()
+
+        # AES-256-GCM cipher — None until handshake establishes the session key
+        self._aesgcm: AESGCM | None = None
 
         # Callback for incoming messages (set by the application layer)
         self.on_message = None
@@ -60,7 +72,17 @@ class Session:
     # --- Send / Receive ---
 
     def send_message(self, msg: Message):
-        data = msg.pack()
+        if self._aesgcm is not None:
+            # Encrypt payload; nonce is 12 random bytes prepended to ciphertext
+            nonce = os.urandom(12)
+            ciphertext = self._aesgcm.encrypt(nonce, msg.payload, None)
+            enc_payload = nonce + ciphertext  # 12 + len(plaintext) + 16 bytes
+            header = struct.pack(HEADER_FORMAT, msg.major, msg.minor,
+                                 int(msg.command), len(enc_payload))
+            data = header + enc_payload
+        else:
+            data = msg.pack()
+
         with self._send_lock:
             try:
                 self.sock.sendall(data)
@@ -82,6 +104,21 @@ class Session:
                 payload = self._recv_exact(payload_len)
                 if payload is None:
                     return None
+
+            # Decrypt if the session key is established
+            if self._aesgcm is not None:
+                if len(payload) < 28:  # nonce(12) + tag(16) minimum
+                    logger.error(f"[{self.role}] Encrypted payload too short: {len(payload)}B")
+                    return None
+                nonce = payload[:12]
+                ciphertext = payload[12:]
+                try:
+                    payload = self._aesgcm.decrypt(nonce, ciphertext, None)
+                except Exception:
+                    logger.error(f"[{self.role}] AES-GCM decryption failed — bad tag")
+                    self.alive = False
+                    return None
+
             self._last_recv_time = time.monotonic()
             msg = Message(Command(cmd) if cmd in Command._value2member_map_ else cmd,
                           payload, major, minor)
@@ -105,6 +142,18 @@ class Session:
                 return None
             buf.extend(chunk)
         return bytes(buf)
+
+    # --- Key derivation ---
+
+    def _derive_session_key(self, priv_key: X25519PrivateKey, peer_pub_bytes: bytes):
+        """Perform X25519 key exchange and derive AES-256-GCM session key via HKDF-SHA256."""
+        peer_pub = X25519PublicKey.from_public_bytes(peer_pub_bytes)
+        shared_secret = priv_key.exchange(peer_pub)
+        kdf = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                   info=b"file_trans_v2_session")
+        session_key = kdf.derive(shared_secret)
+        self._aesgcm = AESGCM(session_key)
+        logger.info(f"[{self.role}] Session key derived (X25519 + HKDF-SHA256)")
 
     # --- Session lifecycle ---
 
@@ -133,22 +182,30 @@ class Session:
         return cls(conn, is_master=False)
 
     def handshake(self) -> bool:
-        """Perform Hello/HelloAck handshake. Returns True on success."""
+        """
+        V2.0 handshake: exchange X25519 public keys in Hello/HelloAck,
+        then derive AES-256-GCM session key.
+        Hello and HelloAck are sent in plaintext; all subsequent messages are encrypted.
+        """
         if self.is_master:
-            self.send_message(msg_hello())
+            priv = X25519PrivateKey.generate()
+            pub = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            self.send_message(msg_hello(pub))
+
             reply = self.recv_message()
             if reply is None:
                 logger.error("[master] No reply to Hello")
                 return False
-            if reply.command == Command.HELLO_ACK:
-                logger.info("[master] Session established (HelloAck received)")
-                return True
-            elif reply.command == Command.BYE:
-                logger.error("[master] Peer rejected session (Bye received, version mismatch?)")
+            if reply.command == Command.BYE:
+                logger.error("[master] Peer rejected session (version mismatch?)")
                 return False
-            else:
+            if reply.command != Command.HELLO_ACK:
                 logger.error(f"[master] Unexpected reply: {reply}")
                 return False
+
+            self._derive_session_key(priv, reply.payload)
+            logger.info("[master] Session established (HelloAck received, encryption ON)")
+            return True
         else:
             msg = self.recv_message()
             if msg is None:
@@ -158,11 +215,18 @@ class Session:
                 logger.error(f"[slave] Expected Hello, got {msg}")
                 return False
             if msg.major != PROTO_MAJOR or msg.minor != PROTO_MINOR:
-                logger.error(f"[slave] Version mismatch: {msg.major}.{msg.minor}")
+                logger.error(f"[slave] Version mismatch: {msg.major}.{msg.minor} "
+                             f"(expected {PROTO_MAJOR}.{PROTO_MINOR})")
                 self.send_message(msg_bye())
                 return False
-            self.send_message(msg_hello_ack())
-            logger.info("[slave] Session established (HelloAck sent)")
+
+            priv = X25519PrivateKey.generate()
+            pub = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            # Send HelloAck in plaintext BEFORE setting _aesgcm
+            self.send_message(msg_hello_ack(pub))
+            # Now derive session key — all subsequent messages will be encrypted
+            self._derive_session_key(priv, msg.payload)
+            logger.info("[slave] Session established (HelloAck sent, encryption ON)")
             return True
 
     def close(self):
@@ -194,13 +258,11 @@ class Session:
             self._heartbeat_slave()
 
     def _heartbeat_master(self):
-        """Periodically send HeartBeat and expect HeartBeatAck."""
+        """Periodically send HeartBeat."""
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if not self.alive:
                 break
-            # HeartBeat is handled by the receive loop, so we just send it.
-            # The receive loop will process HeartBeatAck.
             try:
                 logger.info(f"[{self.role}] Sending HeartBeat")
                 self.send_message(msg_heartbeat())
@@ -233,7 +295,6 @@ class Session:
             if msg is None:
                 self.alive = False
                 break
-            # Auto-handle protocol-level messages
             if msg.command == Command.HEARTBEAT:
                 logger.info(f"[{self.role}] HeartBeat received, sending Ack")
                 self.send_message(msg_heartbeat_ack())
@@ -245,7 +306,6 @@ class Session:
                 logger.info(f"[{self.role}] Bye received from peer")
                 self.alive = False
                 break
-            # Dispatch to application handler
             if self.on_message:
                 self.on_message(msg)
             else:
